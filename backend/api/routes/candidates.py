@@ -3,21 +3,159 @@ from __future__ import annotations
 import logging
 from datetime import datetime, timedelta
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
-from backend.schemas.entities import CandidateCreate, CandidateRead, CompareCandidatesRequest, EmailDraftRequest, EmailSendRequest, EmailRecord
+from backend.schemas.entities import CandidateCreate, CandidateRead, CompareCandidatesRequest, EmailDraftRequest, EmailSendRequest, EmailRecord, ApplicationCreate
 from backend.database.data_store import data_store
 from backend.scripts.services.ai_candidate_service import generate_ranking_explanation, analyze_skill_gap, compare_candidates
 from backend.scripts.services.ai_email_service import draft_candidate_email
 from backend.scripts.services.emailer import send_custom_email
+from backend.api.hr_identity import HRIdentity, get_hr_identity
+from backend.scripts.services.email_identity import ensure_signature
 from backend.database.session import get_db_session
 from backend.models.entities import Candidate, Application, Job, Resume, ResumeParseResult, ApplicationScore, Communication
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+
+def _normalize_skills(values) -> set[str]:
+    """Lower-cased, de-duplicated skill names with the empties dropped."""
+    normalized: set[str] = set()
+    for value in values or []:
+        if not value:
+            continue
+        text = str(value).strip().lower()
+        if text:
+            normalized.add(text)
+    return normalized
+
+
+def _candidate_skill_set(candidate: Candidate) -> set[str]:
+    names = [skill.name for skill in (candidate.skills or [])]
+    for resume in (candidate.resumes or []):
+        names.extend(resume.skills or [])
+    return _normalize_skills(names)
+
+
+def _job_skill_set(job: Job | None) -> set[str]:
+    if job is None:
+        return set()
+    names = list(job.required_skills or []) + list(job.technical_skills or []) + list(job.preferred_skills or [])
+    names.extend(skill.name for skill in (job.skills or []))
+    return _normalize_skills(names)
+
+
+def _skills_overlap_percent(candidate_skills: set[str], job_skills: set[str]) -> int:
+    """Share of a job's skills the candidate covers, as a 0-100 percentage.
+
+    Substring matching is allowed only for names of 3+ characters so short
+    entries like "C" or "R" cannot accidentally match half the list.
+    """
+    if not candidate_skills or not job_skills:
+        return 0
+    matched = 0
+    for wanted in job_skills:
+        for owned in candidate_skills:
+            if owned == wanted or (len(wanted) >= 3 and len(owned) >= 3 and (wanted in owned or owned in wanted)):
+                matched += 1
+                break
+    return int(round(matched / len(job_skills) * 100))
+
+
+def _hire_recommendation(match_score: int) -> str:
+    """The recruiter-facing verdict for a score, so the Candidates table and
+    the profile header never derive it differently."""
+    if match_score >= 85:
+        return "Strong Hire"
+    if match_score >= 70:
+        return "Hire"
+    if match_score >= 50:
+        return "Hold"
+    return "Reject"
+
+
+def _resume_details(candidate: Candidate) -> dict:
+    """Resume-derived lists for the profile: skills, education, experience,
+    projects and certifications. The Candidate row itself carries none of
+    these, so a profile built from it alone renders every panel empty."""
+    resumes = sorted(candidate.resumes or [], key=lambda r: r.id)
+    latest = resumes[-1] if resumes else None
+    parsed = (latest.parsed_json if latest and isinstance(latest.parsed_json, dict) else {}) or {}
+
+    def pick(field):
+        value = getattr(latest, field, None) if latest else None
+        if not value:
+            value = parsed.get(field)
+        return value if isinstance(value, list) else ([value] if value else [])
+
+    skills = [s.name for s in (candidate.skills or [])] or pick("skills")
+    return {
+        "skills": skills,
+        "education": pick("education"),
+        "experience": pick("experience"),
+        "projects": pick("projects"),
+        "certifications": pick("certifications"),
+        "resume_summary": parsed.get("resume_summary") or candidate.summary,
+        "skill_match_breakdown": parsed.get("skill_match_breakdown") or {},
+    }
+
+
+def _resolve_match_score(
+    candidate: Candidate,
+    application: Application | None,
+    ats_score: int,
+    job_skill_sets: list[set[str]],
+) -> int:
+    """The best match score this candidate actually has evidence for.
+
+    Scores live in three places that are populated by different flows, and
+    any of them can be missing: the scored application (ApplicationScore),
+    the application itself, and the candidate row. Falling straight through
+    to candidate.match_score -- what the Candidates tab used to display --
+    showed 0% for anyone whose score only ever landed on their application,
+    and for resume-only candidates who were never scored at all. Take the
+    first score that exists, and derive one from skills overlap when none
+    do; only a candidate with no skills on file at all resolves to 0.
+    """
+    if ats_score:
+        return int(ats_score)
+    if application is not None and application.match_score:
+        return int(application.match_score)
+    if candidate.match_score:
+        return int(candidate.match_score)
+
+    candidate_skills = _candidate_skill_set(candidate)
+    if not candidate_skills:
+        return 0
+    return max((_skills_overlap_percent(candidate_skills, js) for js in job_skill_sets), default=0)
+
+
+def _pick_application(candidate: Candidate, job_id: int | None) -> Application | None:
+    """The application this listing row is about: the one for the filtered
+    job, otherwise the most recent one (not applications[0], which is
+    whichever row the DB happened to return first -- usually the oldest and
+    least relevant)."""
+    applications = candidate.applications or []
+    if not applications:
+        return None
+    if job_id:
+        for application in applications:
+            if application.job_id == job_id:
+                return application
+        return None
+    return max(applications, key=lambda a: (a.updated_at or a.created_at or datetime.min, a.id))
+
+
+def _application_ats_score(application: Application | None) -> int:
+    if application is None or not application.scores:
+        return 0
+    return max((score.ats_score or 0) for score in application.scores)
+
+
 
 
 @router.get("")
@@ -232,42 +370,29 @@ async def get_candidates(
                 role_count_result = await session.execute(role_count_stmt)
                 role_candidate_count = role_count_result.scalar() or 0
 
+        # Skills for every job, used only as the last-resort source for a
+        # match score when a candidate has no scored application at all.
+        jobs_result = await session.execute(select(Job))
+        job_skill_sets = [_job_skill_set(job) for job in jobs_result.scalars().all()]
+
         # Convert to dict and add ATS scores
         items = []
         for c in candidates_list:
-            # Get ATS score from application for this job
-            ats_score = 0
-            application_status = "Applied"
-            application_id = None
-
-            if job_id:
-                for app in c.applications:
-                    if app.job_id == job_id:
-                        application_id = app.id
-                        application_status = app.status
-                        for score in app.scores:
-                            ats_score = score.ats_score
-                            break
-                        break
-            else:
-                # Use first application's score
-                if c.applications:
-                    app = c.applications[0]
-                    application_id = app.id
-                    application_status = app.status
-                    for score in app.scores:
-                        ats_score = score.ats_score
-                        break
+            application = _pick_application(c, job_id)
+            ats_score = _application_ats_score(application)
+            application_id = application.id if application else None
+            application_status = application.status if application else "Applied"
+            match_score = _resolve_match_score(c, application, ats_score, job_skill_sets)
 
             # Apply min_match_score filter
-            if min_match_score > 0 and ats_score < min_match_score:
+            if min_match_score > 0 and match_score < min_match_score:
                 continue
 
             items.append({
                 "id": c.id,
                 "application_id": application_id,
-                "job_id": job_id if job_id is not None else (c.applications[0].job_id if c.applications else None),
-                "job_title": selected_job_title if job_id is not None else (c.applications[0].job.title if c.applications and c.applications[0].job else ""),
+                "job_id": job_id if job_id is not None else (application.job_id if application else None),
+                "job_title": selected_job_title if job_id is not None else (application.job.title if application and application.job else ""),
                 "name": c.name,
                 "email": c.email,
                 "phone": c.phone,
@@ -278,7 +403,8 @@ async def get_candidates(
                 "status": application_status,
                 "candidate_status": c.status,
                 "ats_score": ats_score,
-                "match_score": c.match_score,
+                "match_score": match_score,
+                "hire_recommendation": _hire_recommendation(match_score),
                 "summary": c.summary,
                 "linkedin": c.linkedin,
                 "github": c.github,
@@ -363,6 +489,17 @@ async def get_candidate_by_id(candidate_id: int) -> dict:
                 "resume": resume_data,
             })
 
+        # Resolve the same way the listing does so the profile header and the
+        # Candidates table never disagree about a candidate's match score.
+        jobs_result = await session.execute(select(Job))
+        job_skill_sets = [_job_skill_set(job) for job in jobs_result.scalars().all()]
+        picked = _pick_application(candidate, None)
+        resolved_match_score = _resolve_match_score(
+            candidate, picked, _application_ats_score(picked), job_skill_sets
+        )
+
+        resume_details = _resume_details(candidate)
+
         return {
             "id": candidate.id,
             "name": candidate.name,
@@ -373,8 +510,11 @@ async def get_candidate_by_id(candidate_id: int) -> dict:
             "years_experience": candidate.years_experience,
             "location": candidate.location,
             "status": candidate.status,
-            "match_score": candidate.match_score,
+            "match_score": resolved_match_score,
+            "hire_recommendation": _hire_recommendation(resolved_match_score),
             "summary": candidate.summary,
+            "tags": candidate.tags or [],
+            **resume_details,
             "linkedin": candidate.linkedin,
             "github": candidate.github,
             "portfolio": candidate.portfolio,
@@ -419,6 +559,35 @@ async def status_candidate(candidate_id: int, status: str) -> CandidateRead:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
+@router.post("/{candidate_id}/apply")
+async def apply_candidate_to_job(candidate_id: int, job_id: int) -> dict:
+    """Link an existing candidate to a job by creating an application.
+
+    Exists mainly to fix candidates who ended up with a profile but no
+    application at all — e.g. ones uploaded through the internal resume
+    upload feature before it was fixed to create the application itself.
+    """
+    candidate = await data_store.get_candidate(candidate_id)
+    if not candidate:
+        raise HTTPException(status_code=404, detail="Candidate not found")
+    job = await data_store.get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    existing = [a for a in candidate.get("applications", []) if a.get("job_id") == job_id]
+    if existing:
+        raise HTTPException(status_code=400, detail="This candidate already has an application for that job.")
+
+    application = await data_store.create_application(ApplicationCreate(
+        candidate_id=candidate_id,
+        job_id=job_id,
+        status="Applied",
+        match_score=candidate.get("match_score", 0),
+        ai_summary=candidate.get("summary", ""),
+    ))
+    return application
+
+
 # --- AI Endpoints ---
 
 async def _get_job_context_for_candidate(candidate_id: int) -> dict:
@@ -440,16 +609,20 @@ async def get_candidate_rank(candidate_id: int):
     if not candidate:
         raise HTTPException(status_code=404, detail="Candidate not found")
 
-    if "ranking_explanation" in candidate:
+    # Truthy check, not key-existence -- ranking_explanation is now a real
+    # column on every candidate row, so the key is always present even when
+    # nothing has been generated yet (empty string).
+    if candidate.get("ranking_explanation"):
         return {"ranking_explanation": candidate["ranking_explanation"]}
 
     try:
         job = await _get_job_context_for_candidate(candidate_id)
         explanation = await generate_ranking_explanation(candidate, job)
 
-        if data_store._candidates_by_id.get(candidate_id):
-            data_store._candidates_by_id[candidate_id]["ranking_explanation"] = explanation
-            await data_store._save()
+        async with get_db_session() as db:
+            row = await db.get(Candidate, candidate_id)
+            if row:
+                row.ranking_explanation = explanation
 
         return {"ranking_explanation": explanation}
     except Exception as e:
@@ -463,16 +636,17 @@ async def get_candidate_skill_gap(candidate_id: int):
     if not candidate:
         raise HTTPException(status_code=404, detail="Candidate not found")
 
-    if "skill_gap_analysis" in candidate:
+    if candidate.get("skill_gap_analysis"):
         return candidate["skill_gap_analysis"]
 
     try:
         job = await _get_job_context_for_candidate(candidate_id)
         gap = await analyze_skill_gap(candidate, job)
 
-        if data_store._candidates_by_id.get(candidate_id):
-            data_store._candidates_by_id[candidate_id]["skill_gap_analysis"] = gap
-            await data_store._save()
+        async with get_db_session() as db:
+            row = await db.get(Candidate, candidate_id)
+            if row:
+                row.skill_gap_analysis = gap
 
         return gap
     except Exception as e:
@@ -502,47 +676,79 @@ async def compare_multiple_candidates(payload: CompareCandidatesRequest):
 
 
 @router.post("/{candidate_id}/generate-email")
-async def draft_candidate_email_route(candidate_id: int, payload: EmailDraftRequest):
+async def draft_candidate_email_route(
+    candidate_id: int,
+    payload: EmailDraftRequest,
+    identity: HRIdentity = Depends(get_hr_identity),
+):
     candidate = await data_store.get_candidate(candidate_id)
     job = await data_store.get_job(payload.job_id)
     if not candidate or not job:
         raise HTTPException(status_code=404, detail="Candidate or Job not found")
 
+    identity = identity.merged_with(payload.hr_email, payload.hr_name)
     try:
-        return await draft_candidate_email(candidate, job, payload.email_type)
+        return await draft_candidate_email(
+            candidate, job, payload.email_type, hr_email=identity.email, hr_name=identity.name
+        )
     except Exception as e:
         logger.error(f"Email draft error: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @router.post("/{candidate_id}/send-email", response_model=EmailRecord)
-async def send_candidate_email(candidate_id: int, payload: EmailSendRequest):
+async def send_candidate_email(
+    candidate_id: int,
+    payload: EmailSendRequest,
+    identity: HRIdentity = Depends(get_hr_identity),
+):
     candidate = await data_store.get_candidate(candidate_id)
     if not candidate:
         raise HTTPException(status_code=404, detail="Candidate not found")
 
     # Actually send the email via SMTP (with Sent folder support)
+    identity = identity.merged_with(payload.hr_email, payload.hr_name)
     email_sent = False
+    error_message = ""
     recipient_email = candidate.get("email", "").strip()
-    if recipient_email:
+    body = ensure_signature(payload.body, identity.email, identity.name)
+    if not recipient_email:
+        error_message = (
+            "This candidate has no email address on file, so nothing could be sent. "
+            "Add one on their profile and try again."
+        )
+        logger.warning("Email not sent: candidate %s has no address on file.", candidate_id)
+    else:
         try:
-            email_sent = send_custom_email(
+            # send_custom_email returns a RESULT DICT, not a bool. Assigning it
+            # straight to email_sent made the check below always true (a
+            # populated dict is truthy), so a refused send was still recorded
+            # as "Sent" and the failure was invisible in the UI.
+            send_result = send_custom_email(
                 subject=payload.subject,
-                body=payload.body,
+                body=body,
                 recipient=recipient_email,
-                sender=settings.smtp_from_email
+                sender=identity.email,
+                sender_name=identity.name,
+                reply_to=identity.email,
             )
+            email_sent = bool(send_result.get("success"))
+            if not email_sent:
+                error_message = send_result.get("error_message", "") or "Email service failed to send the message."
+                logger.warning("Email to %s failed: %s", recipient_email, error_message)
         except Exception as e:
             logger.error(f"Failed to send email to {recipient_email}: {e}")
             email_sent = False
+            error_message = "Email service failed to send the message."
 
     # Save to history regardless
     status = "Sent" if email_sent else "Failed"
     return await data_store.add_email_history(
         candidate_id,
         payload.subject,
-        payload.body,
+        body,
         status=status,
+        error_message=error_message,
         email_type=payload.email_type if hasattr(payload, 'email_type') else "",
         draft_saved=False
     )

@@ -2,10 +2,52 @@ import httpx
 import logging
 import asyncio
 import streamlit as st
+from backend.core.config import settings
 
 logger = logging.getLogger(__name__)
-API_URL = "http://localhost:8000"
+API_URL = settings.backend_url.rstrip("/")
 BASE_URL = API_URL  # alias for views that reference api_client.BASE_URL
+
+def hr_identity() -> dict:
+    """The HR account this session is signed in as, used as the email sender.
+
+    The identity is normally stashed at login, but not every login screen did
+    that -- the one on the public home page saved only the token -- so a
+    perfectly valid session could still report "no signed-in HR email". The
+    token is the real source of truth, so fall back to reading the profile
+    from it and cache the result for the rest of the session.
+    """
+    email = st.session_state.get("hr_email") or ""
+    name = st.session_state.get("hr_name") or ""
+    if email and name:
+        return {"hr_email": email, "hr_name": name}
+
+    if st.session_state.get("token"):
+        profile = get_current_hr_user() or {}
+        email = email or profile.get("email") or ""
+        name = name or profile.get("name") or ""
+        if email:
+            st.session_state.hr_email = email
+            st.session_state.hr_name = name or "HR Recruitment Team"
+
+    return {
+        "hr_email": email,
+        "hr_name": name or st.session_state.get("hr_name") or "",
+    }
+
+
+def get_current_hr_user():
+    """Look up the signed-in HR profile (name + email) from the login token."""
+    token = st.session_state.get("token")
+    if not token:
+        return None
+    try:
+        resp = _orig_get(f"{API_URL}/auth/me", params={"token": token}, timeout=10.0)
+        return resp.json() if resp.status_code == 200 else None
+    except Exception as e:
+        logger.error(f"Error fetching current HR user: {e}")
+        return None
+
 
 def _get_headers():
     token = st.session_state.get("token")
@@ -112,8 +154,8 @@ def generate_bulk_interview_drafts(communication_ids: list[int]):
     try:
         resp = httpx.post(
             f"{API_URL}/communications/generate-drafts",
-            json={"communication_ids": communication_ids},
-            timeout=90.0,
+            json={"communication_ids": communication_ids, **hr_identity()},
+            timeout=250.0,
         )
         if resp.status_code == 200:
             return resp.json()
@@ -129,13 +171,45 @@ def generate_interview_draft(comm_id, regenerate=False):
     try:
         resp = httpx.post(
             f"{API_URL}/communications/{comm_id}/generate-draft",
-            json={"regenerate": regenerate},
-            timeout=60.0,
+            json={"regenerate": regenerate, **hr_identity()},
+            timeout=250.0,
         )
-        return resp.json() if resp.status_code == 200 else None
+        if resp.status_code == 200:
+            return resp.json()
+        try:
+            detail = resp.json().get("detail", f"Request failed with status {resp.status_code}")
+        except Exception:
+            detail = f"Request failed with status {resp.status_code}"
+        logger.error(f"Error generating interview draft: {detail}")
+        return {"error": detail}
     except Exception as e:
         logger.error(f"Error generating interview draft: {e}")
-        return None
+        return {"error": str(e)}
+
+
+# Sending is the slowest thing this client does: SMTP connect, STARTTLS,
+# login, send, then the backend's DB writes.
+SEND_TIMEOUT_SECONDS = 60.0
+
+
+def _send_failure_payload(resp, fallback_message: str) -> dict:
+    """Turn a failed send response into the {success, message, ...} shape the
+    Communications page renders, keeping the server's own explanation."""
+    try:
+        body = resp.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    message = body.get("message") or body.get("error_message") or body.get("detail") or fallback_message
+    return {
+        "success": False,
+        "sent": body.get("sent", 0),
+        "failed": body.get("failed", 0),
+        "message": message,
+        "error_message": message,
+        "status": body.get("status", "failed"),
+    }
 
 
 def send_interview_draft(comm_id):
@@ -143,9 +217,13 @@ def send_interview_draft(comm_id):
     try:
         resp = httpx.post(
             f"{API_URL}/communications/{comm_id}/send",
-            timeout=30.0,
+            timeout=SEND_TIMEOUT_SECONDS,
         )
-        return resp.json() if resp.status_code == 200 else None
+        if resp.status_code == 200:
+            return resp.json()
+        # A failed send still answers with why it failed -- hand that back
+        # instead of None so the page can show the real reason.
+        return _send_failure_payload(resp, "Failed to send the interview invitation.")
     except Exception as e:
         logger.error(f"Error sending interview draft: {e}")
         return None
@@ -171,7 +249,9 @@ def save_interview_draft(comm_id, subject, body):
 def cancel_interview_communication(comm_id):
     """Cancel a pending interview communication record."""
     try:
-        resp = httpx.post(
+        # The route is declared as PUT; POSTing here returned 405 and the
+        # Cancel button never did anything.
+        resp = httpx.put(
             f"{API_URL}/communications/{comm_id}/cancel",
             timeout=15.0,
         )
@@ -247,6 +327,22 @@ def get_candidate(candidate_id):
         logger.error(f"Error fetching candidate: {e}")
         return None
 
+def apply_candidate_to_job(candidate_id, job_id):
+    """Link an existing candidate to a job by creating an application for them."""
+    try:
+        resp = httpx.post(f"{API_URL}/candidates/{candidate_id}/apply", params={"job_id": job_id}, timeout=15.0)
+        if resp.status_code == 200:
+            return resp.json()
+        try:
+            detail = resp.json().get("detail", f"Request failed with status {resp.status_code}")
+        except Exception:
+            detail = f"Request failed with status {resp.status_code}"
+        logger.error(f"Error applying candidate to job: {detail}")
+        return {"error": detail}
+    except Exception as e:
+        logger.error(f"Error applying candidate to job: {e}")
+        return {"error": str(e)}
+
 @st.cache_data(ttl=30, show_spinner=False)
 def add_candidate_note(candidate_id, note):
     try:
@@ -279,7 +375,7 @@ def get_candidate_skill_gap(candidate_id):
 def compare_candidates(candidate_ids, job_id):
     try:
         payload = {"candidate_ids": candidate_ids, "job_id": job_id}
-        resp = httpx.post(f"{API_URL}/candidates/compare", json=payload, timeout=90.0)
+        resp = httpx.post(f"{API_URL}/candidates/compare", json=payload, timeout=250.0)
         return resp.json() if resp.status_code == 200 else None
     except Exception as e:
         logger.error(f"Error comparing candidates: {e}")
@@ -287,16 +383,23 @@ def compare_candidates(candidate_ids, job_id):
 
 def generate_candidate_email(candidate_id, email_type, job_id):
     try:
-        payload = {"email_type": email_type, "job_id": job_id}
-        resp = httpx.post(f"{API_URL}/candidates/{candidate_id}/generate-email", json=payload, timeout=60.0)
-        return resp.json() if resp.status_code == 200 else None
+        payload = {"email_type": email_type, "job_id": job_id, **hr_identity()}
+        resp = httpx.post(f"{API_URL}/candidates/{candidate_id}/generate-email", json=payload, timeout=250.0)
+        if resp.status_code == 200:
+            return resp.json()
+        try:
+            detail = resp.json().get("detail", f"Request failed with status {resp.status_code}")
+        except Exception:
+            detail = f"Request failed with status {resp.status_code}"
+        logger.error(f"Error generating email: {detail}")
+        return {"error": detail}
     except Exception as e:
         logger.error(f"Error generating email: {e}")
-        return None
+        return {"error": str(e)}
 
 def send_candidate_email(candidate_id, subject, body):
     try:
-        payload = {"subject": subject, "body": body}
+        payload = {"subject": subject, "body": body, **hr_identity()}
         resp = httpx.post(f"{API_URL}/candidates/{candidate_id}/send-email", json=payload)
         return resp.json() if resp.status_code == 200 else None
     except Exception as e:
@@ -358,21 +461,28 @@ def get_communications_history_db(page=1, page_size=25, status=None):
 
 def generate_communication_email(payload):
     try:
-        resp = httpx.post(f"{API_URL}/communications/generate", json=payload, timeout=60.0)
-        return resp.json() if resp.status_code == 200 else None
+        resp = httpx.post(f"{API_URL}/communications/generate", json=payload, timeout=250.0)
+        if resp.status_code == 200:
+            return resp.json()
+        try:
+            detail = resp.json().get("detail", f"Request failed with status {resp.status_code}")
+        except Exception:
+            detail = f"Request failed with status {resp.status_code}"
+        logger.error(f"Error generating communication email: {detail}")
+        return {"error": detail}
     except Exception as e:
         logger.error(f"Error generating communication email: {e}")
-        return None
+        return {"error": str(e)}
 
 
 def send_communication_email(payload):
     try:
-        resp = httpx.post(f"{API_URL}/communications/send", json=payload, timeout=10.0)
+        resp = httpx.post(f"{API_URL}/communications/send", json=payload, timeout=SEND_TIMEOUT_SECONDS)
         if resp.status_code == 200:
             clear_candidates_cache()
             clear_interviews_cache()
             return resp.json()
-        return None
+        return _send_failure_payload(resp, "Email service failed to send the message.")
     except Exception as e:
         logger.error(f"Error sending communication email: {e}")
         return None
@@ -380,14 +490,17 @@ def send_communication_email(payload):
 
 def send_communication_email_with_attachment(payload, uploaded_file):
     try:
-        data = {k: str(v) if v is not None else "" for k, v in payload.items()}
+        # Drop None rather than sending "" -- the multipart endpoint types
+        # job_id/interview_id as `int | None`, and an empty string fails that
+        # validation instead of falling back to the Form default.
+        data = {k: str(v) for k, v in payload.items() if v is not None}
         files = {"file": (uploaded_file.name, uploaded_file.getvalue(), uploaded_file.type)}
-        resp = httpx.post(f"{API_URL}/communications/send-multipart", data=data, files=files, timeout=30.0)
+        resp = httpx.post(f"{API_URL}/communications/send-multipart", data=data, files=files, timeout=SEND_TIMEOUT_SECONDS)
         if resp.status_code == 200:
             clear_candidates_cache()
             clear_interviews_cache()
             return resp.json()
-        return None
+        return _send_failure_payload(resp, "Email service failed to send the message.")
     except Exception as e:
         logger.error(f"Error sending communication email with attachment: {e}")
         return None
@@ -405,7 +518,7 @@ def save_communication_draft(payload):
         logger.error(f"Error saving communication draft: {e}")
         return None
 
-def send_bulk_communications(communication_ids: list[int], subject: str, body: str, sender_name: str = "Recruitment Team"):
+def send_bulk_communications(communication_ids: list[int], subject: str, body: str, sender_name: str = ""):
     """Send bulk emails to multiple pending communication records."""
     try:
         payload = {
@@ -413,18 +526,21 @@ def send_bulk_communications(communication_ids: list[int], subject: str, body: s
             "subject": subject,
             "body": body,
             "sender_name": sender_name,
+            **hr_identity(),
         }
         resp = httpx.post(
             f"{API_URL}/communications/send-bulk",
             json=payload,
             timeout=60.0,
         )
-        if resp.status_code == 200:
+        # 207 is the backend's partial success (some sent, some failed): those
+        # emails really did go out, so the caches are stale either way.
+        if resp.status_code in (200, 207):
             clear_candidates_cache()
             clear_interviews_cache()
             return resp.json()
         logger.error(f"Bulk send failed with status {resp.status_code}: {resp.text}")
-        return None
+        return _send_failure_payload(resp, "Email service failed to send the messages.")
     except Exception as e:
         logger.error(f"Error sending bulk communications: {e}")
         return None
@@ -435,7 +551,7 @@ def upload_single_resume(file_bytes, filename, job_id=None):
     try:
         files = {"file": (filename, file_bytes, "application/octet-stream")}
         data = {"job_id": job_id} if job_id else {}
-        resp = httpx.post(f"{API_URL}/resumes/upload", files=files, data=data, timeout=90.0)
+        resp = httpx.post(f"{API_URL}/resumes/upload", files=files, data=data, timeout=250.0)
         return resp.json() if resp.status_code == 200 else None
     except Exception as e:
         logger.error(f"Error uploading single resume: {e}")
@@ -579,16 +695,30 @@ def clear_employees_cache():
     get_dashboard_data_batched.clear()
 
 
+def _error_payload(resp, fallback):
+    """Turn a failed response into {"error": <reason>} so the UI can show why.
+
+    Returning a bare None threw away the server's explanation -- a job that
+    failed to save reported only "Failed to save job posting.", with the real
+    cause visible nowhere but the backend log.
+    """
+    try:
+        detail = resp.json().get("detail")
+    except Exception:
+        detail = None
+    return {"error": detail or f"{fallback} (HTTP {resp.status_code})"}
+
+
 def create_job(payload):
     try:
         resp = httpx.post(f"{API_URL}/jobs", json=payload)
         if resp.status_code == 200:
             clear_jobs_cache()
             return resp.json()
-        return None
+        return _error_payload(resp, "The server rejected the job posting.")
     except Exception as e:
         logger.error(f"Error creating job: {e}")
-        return None
+        return {"error": str(e)}
 
 
 # --- Candidate Shortlist Endpoints ---
@@ -672,26 +802,30 @@ def clone_job(job_id):
 
 def generate_jd(payload):
     try:
-        resp = httpx.post(f"{API_URL}/jobs/generate-jd", json=payload, timeout=90.0)
-        return resp.json() if resp.status_code == 200 else None
+        resp = httpx.post(f"{API_URL}/jobs/generate-jd", json=payload, timeout=250.0)
+        if resp.status_code == 200:
+            return resp.json()
+        return _error_payload(resp, "AI generation failed.")
     except Exception as e:
         logger.error(f"Error generating JD: {e}")
-        return None
+        return {"error": str(e)}
 
 def upload_and_generate_jd(file_bytes, filename):
     try:
         files = {"file": (filename, file_bytes, "application/octet-stream")}
-        resp = httpx.post(f"{API_URL}/jobs/upload-and-generate", files=files, timeout=90.0)
-        return resp.json() if resp.status_code == 200 else None
+        resp = httpx.post(f"{API_URL}/jobs/upload-and-generate", files=files, timeout=250.0)
+        if resp.status_code == 200:
+            return resp.json()
+        return _error_payload(resp, "AI generation failed.")
     except Exception as e:
         logger.error(f"Error generating JD from document: {e}")
-        return None
+        return {"error": str(e)}
 
 def regenerate_jd(job_id, raw_text, current_draft):
     try:
         payload = {"raw_text": raw_text, "current_draft": current_draft}
         # If job_id is not yet created, we can just use 0
-        resp = httpx.post(f"{API_URL}/jobs/{job_id}/regenerate", json=payload, timeout=90.0)
+        resp = httpx.post(f"{API_URL}/jobs/{job_id}/regenerate", json=payload, timeout=250.0)
         return resp.json() if resp.status_code == 200 else None
     except Exception as e:
         logger.error(f"Error regenerating JD: {e}")
@@ -722,7 +856,7 @@ def update_candidate_status(candidate_id, status):
 def upload_resume(file_bytes, filename):
     try:
         files = {"file": (filename, file_bytes, "application/octet-stream")}
-        resp = httpx.post(f"{API_URL}/resumes/upload", files=files, timeout=90.0)
+        resp = httpx.post(f"{API_URL}/resumes/upload", files=files, timeout=250.0)
         if resp.status_code == 200:
             clear_candidates_cache()
             get_upload_history.clear()
@@ -738,7 +872,7 @@ def parse_resume_text(text, filename="pasted_resume.txt"):
         resp = httpx.post(
             f"{API_URL}/resumes/parse-text",
             data={"text": text, "filename": filename},
-            timeout=90.0,
+            timeout=250.0,
         )
         if resp.status_code == 200:
             clear_candidates_cache()
@@ -752,7 +886,7 @@ def parse_resume_text(text, filename="pasted_resume.txt"):
 
 def screen_candidate_against_job(candidate_id, job_id):
     try:
-        resp = httpx.get(f"{API_URL}/ai-screening", params={"candidate_id": candidate_id, "job_id": job_id}, timeout=90.0)
+        resp = httpx.get(f"{API_URL}/ai-screening", params={"candidate_id": candidate_id, "job_id": job_id}, timeout=250.0)
         if resp.status_code == 200:
             clear_candidates_cache()
             return resp.json()
@@ -842,7 +976,10 @@ def generate_interview_questions(interview_id, round_type, difficulty_level=None
 
     try:
         payload = {"round_type": round_type, "difficulty_level": difficulty_level, "number_of_questions": number_of_questions, "regenerate": regenerate}
-        resp = httpx.post(f"{API_URL}/interviews/{interview_id}/generate-questions", json=payload, timeout=40.0)
+        # Generation time scales with the number of questions -- ten takes a
+        # little over three minutes locally, so a flat 250s cut the larger
+        # requests off and the page reported a failure for work that finished.
+        resp = httpx.post(f"{API_URL}/interviews/{interview_id}/generate-questions", json=payload, timeout=900.0)
         if resp.status_code == 200:
             return resp.json()
         # Surface a structured error so the caller can show a meaningful message.
@@ -878,7 +1015,7 @@ def log_interview_decision(interview_id, decision):
         return None
 def draft_interview_email(interview_id, email_mode):
     try:
-        resp = httpx.post(f"{API_URL}/interviews/{interview_id}/generate-email", json={"email_mode": email_mode}, timeout=30.0)
+        resp = httpx.post(f"{API_URL}/interviews/{interview_id}/generate-email", json={"email_mode": email_mode, **hr_identity()}, timeout=250.0)
         return resp.json() if resp.status_code == 200 else None
     except Exception:
         return None
@@ -965,7 +1102,7 @@ def get_employee_performance_summary(employee_id):
 
 def generate_talent_insights(employee_id):
     try:
-        resp = httpx.post(f"{API_URL}/employees/{employee_id}/talent-insights", timeout=60.0)
+        resp = httpx.post(f"{API_URL}/employees/{employee_id}/talent-insights", timeout=250.0)
         if resp.status_code == 200:
             clear_employees_cache()
             return resp.json()
@@ -1069,7 +1206,7 @@ def refresh_analytics():
 
 def chat_with_copilot(session_id, message):
     try:
-        resp = httpx.post(f"{API_URL}/copilot/chat", json={"session_id": session_id, "message": message}, timeout=60.0)
+        resp = httpx.post(f"{API_URL}/copilot/chat", json={"session_id": session_id, "message": message}, timeout=250.0)
         return resp.json() if resp.status_code == 200 else None
     except Exception as e:
         logger.error(f"Error chatting with copilot: {e}")
@@ -1105,7 +1242,7 @@ def chat_with_assistant(session_id: str, message: str, history: list, current_pa
             "history": history,
             "current_page": current_page
         }
-        resp = httpx.post(f"{API_URL}/api/assistant/chat", json=payload, timeout=60.0)
+        resp = httpx.post(f"{API_URL}/api/assistant/chat", json=payload, timeout=250.0)
         return resp.json() if resp.status_code == 200 else None
     except Exception as e:
         logger.error(f"Error chatting with assistant: {e}")
@@ -1229,13 +1366,53 @@ def submit_public_application(
             f"Response: {resp.text}"
         )
 
-        return None
+        # Return the reason rather than None. Swallowed, a 422 naming the one
+        # field at fault reached the applicant as "try again later", which no
+        # amount of trying again would fix.
+        return {"error": _application_error_message(resp)}
 
     except Exception as e:
         logger.exception(
             f"Error submitting public application: {e}"
         )
-        return None
+        return {"error": f"Could not reach the server: {e}"}
+
+
+_FIELD_LABELS = {
+    "full_name": "Full Name", "email": "Email Address", "phone": "Phone Number",
+    "location": "Current Location", "linkedin": "LinkedIn URL",
+    "portfolio": "Portfolio URL", "current_title": "Current Job Title",
+    "years_experience": "Years of Experience", "current_company": "Current Company",
+    "github": "GitHub URL", "skills": "Skills", "cover_letter": "Cover Letter",
+    "resume": "Resume",
+}
+
+
+def _application_error_message(resp) -> str:
+    """A readable reason from a failed application POST."""
+    try:
+        detail = resp.json().get("detail")
+    except Exception:
+        detail = None
+
+    if isinstance(detail, str):
+        return detail
+    if isinstance(detail, list):
+        missing, other = [], []
+        for item in detail:
+            loc = [str(part) for part in (item.get("loc") or []) if part != "body"]
+            field = _FIELD_LABELS.get(loc[-1] if loc else "", " → ".join(loc) or "the form")
+            if item.get("type") == "missing":
+                missing.append(field)
+            else:
+                other.append(f"{field}: {item.get('msg', 'invalid')}")
+        parts = []
+        if missing:
+            parts.append("Please fill in " + ", ".join(missing) + ".")
+        parts.extend(other)
+        if parts:
+            return " ".join(parts)
+    return f"The server rejected the application (status {resp.status_code})."
 # --- HR APPLICATIONS API ---
 
 @st.cache_data(ttl=30, show_spinner=False)

@@ -10,6 +10,29 @@ from frontend.utils.constants import SHORTLISTABLE_CANDIDATE_STATUSES
 logger = logging.getLogger(__name__)
 
 
+PLACEHOLDER_EMAIL_DOMAINS = ("example.com", "example.org", "example.net", "test.com")
+NOT_SPECIFIED = "Not specified"
+
+
+def _shown(value, fallback: str = NOT_SPECIFIED) -> str:
+    """Field text for display: never render an empty cell."""
+    text = str(value).strip() if value is not None else ""
+    return text or fallback
+
+
+def _is_real_candidate_email(email: str) -> bool:
+    """Seed/test rows use placeholder domains -- keep them out of the recruiter view."""
+    return bool(email) and not email.strip().lower().endswith(PLACEHOLDER_EMAIL_DOMAINS)
+
+
+def _experience_label(years) -> str:
+    try:
+        years = int(years or 0)
+    except (TypeError, ValueError):
+        years = 0
+    return "Fresher" if years == 0 else f"{years} Yrs"
+
+
 def render_candidates():
     st.markdown(
         """
@@ -83,7 +106,10 @@ def _render_candidates_list():
         logger.warning("Candidates tab received %s invalid row(s)", len(candidates) - len(valid_candidates))
         st.warning("Some candidate records were ignored because the API returned invalid data.")
 
-    candidates = valid_candidates
+    candidates = [c for c in valid_candidates if _is_real_candidate_email(c.get("email", ""))]
+    hidden = len(valid_candidates) - len(candidates)
+    if hidden:
+        logger.info("Candidates tab hid %s placeholder-domain row(s)", hidden)
 
     if not candidates:
         st.info("No candidates found.")
@@ -93,23 +119,32 @@ def _render_candidates_list():
     for c in candidates:
         apps = c.get("applications", [])
         matching_app = next( (a for a in apps if a.get("id") == c.get("application_id")), {} )
+        # The backend already resolves this across the application score, the
+        # application and the candidate row (see _resolve_match_score), so take
+        # it as given. A 0 here means there was genuinely nothing to score --
+        # no application and no skills on file -- so show a dash rather than
+        # implying the candidate scored zero.
+        score = c.get("match_score") or 0
         df_data.append(
             {
                 "App ID": c.get("application_id", ""),
                 "ID": c.get("id", ""),
+                "JobID": c.get("job_id"),
                 "Email": c.get("email", ""),
-                "Job": c.get("job_title", ""),
-                "Match": f"{matching_app.get('match_score', c.get('match_score', 0))}%",
-                "Name": c.get("name", "Unknown"),
-                "Status": matching_app.get("status", c.get("status", "Unknown")),
-                "Experience": f"{c.get('years_experience', 0)} Yrs",
-                "Rec": c.get("hire_recommendation", "N/A"),
+                "Job": _shown(c.get("job_title"), "Not assigned"),
+                "Match": f"{score}%" if score else "—",
+                "Name": _shown(c.get("name"), "Unknown"),
+                "Status": _shown(matching_app.get("status") or c.get("status"), "Unknown"),
+                "Experience": _experience_label(c.get("years_experience")),
+                "Rec": _shown(c.get("hire_recommendation"), "Not rated"),
                 "Updated": c.get("updated_at", "")[:10] if c.get("updated_at") else "",
             }
         )
     df = pd.DataFrame(df_data)
-    # Ensure App ID is the first column for shortlist; keep ID as secondary reference
-    df = df[["App ID", "ID", "Email", "Job", "Match", "Name", "Status", "Experience", "Rec", "Updated"]]
+    # Ensure App ID is the first column for shortlist; keep ID as secondary reference.
+    # JobID rides along (hidden) so "Compare Selected" can tell whether the
+    # selected rows share a job without requiring the Job Filter to be preset.
+    df = df[["App ID", "ID", "JobID", "Email", "Job", "Match", "Name", "Status", "Experience", "Rec", "Updated"]]
 
     event = st.dataframe(
         df,
@@ -120,6 +155,7 @@ def _render_candidates_list():
         column_config={
             "App ID": st.column_config.NumberColumn(width="small"),
             "ID": st.column_config.NumberColumn(width="small"),
+            "JobID": None,
             "Email": st.column_config.TextColumn(width="medium"),
             "Job": st.column_config.TextColumn(width="medium"),
             "Match": st.column_config.TextColumn(width="small"),
@@ -144,36 +180,90 @@ def _render_candidates_list():
             disabled=len(selected_rows) < 2 or len(selected_rows) > 4,
             width="stretch",
         ):
-            if job_filter == 0:
-                st.error("Please select a specific Job Filter first to compare candidates.")
+            # Compare against a job every selected candidate actually applied
+            # to. The JobID column only carries each row's primary
+            # application, so two candidates who share a job still look
+            # mismatched there whenever their primary applications differ --
+            # and two distinct jobs can carry the same title, which made the
+            # old check reject selections that looked identical on screen.
+            # Intersect their full application lists instead.
+            applied_jobs = []
+            for row_idx in selected_rows:
+                cand_id = int(df.iloc[row_idx]["ID"])
+                job_ids = set()
+                primary_job = df.iloc[row_idx]["JobID"]
+                if pd.notna(primary_job):
+                    job_ids.add(int(primary_job))
+                detail = api_client.get_candidate(cand_id) or {}
+                for app in detail.get("applications") or []:
+                    if app.get("job_id"):
+                        job_ids.add(int(app["job_id"]))
+                applied_jobs.append((df.iloc[row_idx]["Name"], job_ids))
+
+            shared_jobs = set.intersection(*[jobs for _, jobs in applied_jobs])
+
+            def _job_label(job_id: int) -> str:
+                return f"{job_opts.get(job_id, 'Unknown job')} (#{job_id})"
+
+            if not any(jobs for _, jobs in applied_jobs):
+                st.error("Selected candidates aren't linked to any job, so they can't be compared.")
+            elif not shared_jobs:
+                detail_lines = "; ".join(
+                    f"{name}: {', '.join(_job_label(j) for j in sorted(jobs)) or 'no application'}"
+                    for name, jobs in applied_jobs
+                )
+                st.error(
+                    "Selected candidates have no job in common, so there is nothing to "
+                    f"compare them on. Applications on file — {detail_lines}."
+                )
             else:
+                # Honour the Job Filter when it names one of the shared jobs,
+                # otherwise prefer the first selection's own job.
+                primary_job = df.iloc[selected_rows[0]]["JobID"]
+                if job_id_param in shared_jobs:
+                    chosen_job = job_id_param
+                elif pd.notna(primary_job) and int(primary_job) in shared_jobs:
+                    chosen_job = int(primary_job)
+                else:
+                    chosen_job = sorted(shared_jobs)[0]
                 st.session_state.compare_cands = [int(df.iloc[r]["ID"]) for r in selected_rows]
-                st.session_state.compare_job_id = job_filter
+                st.session_state.compare_job_id = chosen_job
+                st.session_state.compare_job_label = _job_label(chosen_job)
                 st.session_state.compare_mode = True
                 st.rerun()
     with c3:
         shortlist_disabled = len(selected_rows) == 0
         # Check if any selected candidates are in non-shortlistable status
         non_shortlistable_selected = False
+        # Candidates without an application record have no App ID (NaN in the
+        # dataframe) and can't be shortlisted — there's nothing to shortlist.
+        missing_app_id_selected = False
         if selected_rows:
             for r in selected_rows:
                 candidate_status = df.iloc[r]["Status"].strip().lower()
                 # st.caption(f"DEBUG status = '{candidate_status}' (len={len(candidate_status)})")
                 if candidate_status not in SHORTLISTABLE_CANDIDATE_STATUSES:
                     non_shortlistable_selected = True
-                    break
-        if non_shortlistable_selected:
+                if pd.isna(df.iloc[r]["App ID"]):
+                    missing_app_id_selected = True
+        if non_shortlistable_selected or missing_app_id_selected:
             shortlist_disabled = True
         shortlist_label = (
             f"Shortlist Selected ({len(selected_rows)})" if selected_rows else "Shortlist Selected"
         )
+        if missing_app_id_selected:
+            shortlist_help = "One or more selected candidates have no application on file and can't be shortlisted."
+        elif non_shortlistable_selected:
+            shortlist_help = "Cannot shortlist candidates that are already Hired, Rejected, Shortlisted, or Interviewed"
+        else:
+            shortlist_help = None
         if st.button(
             shortlist_label,
             disabled=shortlist_disabled,
             width="stretch",
-            help="Cannot shortlist candidates that are already Hired, Rejected, Shortlisted, or Interviewed" if non_shortlistable_selected else None,
+            help=shortlist_help,
         ):
-            selected_app_ids = [int(df.iloc[r]["App ID"]) for r in selected_rows]
+            selected_app_ids = [int(df.iloc[r]["App ID"]) for r in selected_rows if pd.notna(df.iloc[r]["App ID"])]
             with st.spinner(f"Shortlisting {len(selected_app_ids)} candidate(s)..."):
                 result = api_client.shortlist_bulk(selected_app_ids)
                 if result and result.get("success"):
@@ -203,17 +293,44 @@ def _render_candidates_list():
 def _render_compare_view():
     st.button("← Back to List", on_click=lambda: st.session_state.update({"compare_mode": False}))
     st.markdown("### Candidate Comparison")
+    job_label = st.session_state.get("compare_job_label")
+    if job_label:
+        st.caption(f"Compared against {job_label}")
 
-    with st.spinner("AI is analyzing and comparing candidates..."):
-        res = api_client.compare_candidates(
-            st.session_state.compare_cands,
-            st.session_state.compare_job_id,
-        )
-    if not res:
-        st.error("Comparison failed.")
+    # Cache the result under a key tied to this exact candidate set + job so
+    # it survives navigating to another module and back (or any other
+    # rerun) instead of paying for a fresh, slow AI call every single time
+    # this view renders. Only an explicit "Regenerate" click discards it.
+    cand_key = "-".join(str(c) for c in sorted(st.session_state.compare_cands))
+    rkey = f"compare_result_{cand_key}_{st.session_state.compare_job_id}"
+
+    if rkey not in st.session_state:
+        with st.spinner("AI is analyzing and comparing candidates..."):
+            st.session_state[rkey] = api_client.compare_candidates(
+                st.session_state.compare_cands,
+                st.session_state.compare_job_id,
+            )
+
+    res = st.session_state.get(rkey)
+    if not res or res.get("error"):
+        st.error(f"Comparison failed: {res.get('error')}" if res and res.get("error") else "Comparison failed.")
+        if st.button("Retry"):
+            st.session_state.pop(rkey, None)
+            st.rerun()
         return
 
     table = res.get("comparison_table", [])
+    if not table:
+        st.warning("AI returned no comparison data. Please try again.")
+        if st.button("Retry"):
+            st.session_state.pop(rkey, None)
+            st.rerun()
+        return
+
+    if st.button("🔄 Regenerate Comparison"):
+        st.session_state.pop(rkey, None)
+        st.rerun()
+
     cols = st.columns(len(table))
     for i, col in enumerate(cols):
         with col:
@@ -226,7 +343,6 @@ def _render_compare_view():
 def _render_candidate_profile(candidate_id: int):
     st.button("← Back to List", on_click=lambda: st.session_state.update({"selected_candidate_id": None}))
     candidate = api_client.get_candidate(candidate_id)
-    st.json(candidate[0]) 
     if not candidate:
         st.error("Candidate not found.")
         return
@@ -264,19 +380,24 @@ def _render_candidate_profile(candidate_id: int):
         if candidate.get("match_score", 0) >= 50
         else "Reject"
     )
-    status = candidate.get("status", "N/A")
+    status = candidate.get("status") or "Unknown"
     match_score = candidate.get("match_score", 0)
     current_title = candidate.get("current_title", "")
     location = candidate.get("location", "")
 
-    st.markdown(f"## {candidate['name']}")
-    st.markdown(f"**{current_title}** • {location}")
+    current_company = candidate.get("current_company", "")
+
+    st.markdown(f"## {_shown(candidate.get('name'), 'Unknown candidate')}")
+    headline = _shown(current_title, "Role not specified")
+    if str(current_company).strip():
+        headline += f" at {current_company}"
+    st.markdown(f"**{headline}** • {_shown(location)}")
 
     cards = st.columns([1.25, 1, 1, 1])
     cards[0].metric("Match Score", f"{match_score}%", delta=hire_rec)
     cards[1].metric("Status", status)
     cards[2].metric("Recommendation", hire_rec)
-    cards[3].metric("Experience", f"{candidate.get('years_experience', 0)} yrs")
+    cards[3].metric("Experience", _experience_label(candidate.get("years_experience")))
 
     t1, t2, t3, t4, t5 = st.tabs(
         ["Candidate Overview", "AI Ranking", "Skill Gap", "Recruiter Actions", "Email"]
@@ -286,17 +407,19 @@ def _render_candidate_profile(candidate_id: int):
         c1, c2 = st.columns([2, 1])
         with c1:
             st.markdown("#### Candidate Information")
-            st.write(f"**Email:** {candidate.get('email', 'N/A')}")
-            st.write(f"**Phone:** {candidate.get('phone', 'N/A')}")
-            st.write(f"**LinkedIn:** {candidate.get('linkedin', 'N/A')}")
-            st.write(f"**GitHub:** {candidate.get('github', 'N/A')}")
-            st.write(f"**Portfolio:** {candidate.get('portfolio', 'N/A')}")
-            st.write(f"**Current Title:** {current_title}")
-            st.write(f"**Location:** {location}")
-            st.write(f"**Status:** {status}")
-            st.write(f"**Tags:** {', '.join(candidate.get('tags', [])) or 'N/A'}")
+            st.write(f"**Email:** {_shown(candidate.get('email'))}")
+            st.write(f"**Phone:** {_shown(candidate.get('phone'))}")
+            st.write(f"**LinkedIn:** {_shown(candidate.get('linkedin'), 'Not linked')}")
+            st.write(f"**GitHub:** {_shown(candidate.get('github'), 'Not linked')}")
+            st.write(f"**Portfolio:** {_shown(candidate.get('portfolio'), 'Not linked')}")
+            st.write(f"**Current Title:** {_shown(current_title)}")
+            st.write(f"**Current Company:** {_shown(current_company)}")
+            st.write(f"**Location:** {_shown(location)}")
+            st.write(f"**Experience:** {_experience_label(candidate.get('years_experience'))}")
+            st.write(f"**Status:** {_shown(status, 'Unknown')}")
+            st.write(f"**Tags:** {', '.join(candidate.get('tags', [])) or NOT_SPECIFIED}")
             st.markdown("#### Resume Overview")
-            st.write(resume_summary)
+            st.write(_shown(resume_summary, "No resume summary available."))
 
         with c2:
             st.markdown("#### Resume Matching")
@@ -343,7 +466,10 @@ def _render_candidate_profile(candidate_id: int):
     with t2:
         st.markdown("#### Candidate Ranking & AI Suitability")
         rank_res = {}
-        if "ranking_explanation" in candidate:
+        # Truthy, not key-existence: the column exists on every row and is empty
+        # until the AI has run, so a key check would permanently skip generation
+        # and the tab would read "unavailable" forever.
+        if candidate.get("ranking_explanation"):
             rank_res = {"ranking_explanation": candidate["ranking_explanation"]}
         else:
             with st.spinner("AI is evaluating candidate rank..."):
@@ -363,7 +489,9 @@ def _render_candidate_profile(candidate_id: int):
     with t3:
         st.markdown("#### Skill Gap Analysis")
         gap_res = {}
-        if "skill_gap_analysis" in candidate:
+        # Same as the ranking tab: the saved analysis is reused across page
+        # navigation, and only a genuinely empty one triggers a new AI run.
+        if candidate.get("skill_gap_analysis"):
             gap_res = candidate["skill_gap_analysis"]
         else:
             with st.spinner("AI is analyzing skill gaps..."):
@@ -471,7 +599,7 @@ def _render_candidate_profile(candidate_id: int):
                         res = api_client.generate_candidate_email(
                             candidate_id, email_type, job_id
                         )
-                    if res:
+                    if res and not res.get("error"):
                         st.session_state[f"email_subj_{candidate_id}"] = res.get(
                             "subject", ""
                         )
@@ -479,7 +607,8 @@ def _render_candidate_profile(candidate_id: int):
                             "body", ""
                         )
                     else:
-                        st.error("Failed to generate draft.")
+                        reason = res.get("error") if res else "Unknown error"
+                        st.error(f"Failed to generate draft: {reason}")
 
             with c2:
                 subj_key = f"email_subj_{candidate_id}"
@@ -509,7 +638,7 @@ def _render_candidate_profile(candidate_id: int):
                 st.write("No emails sent yet.")
             for msg in history:
                 with st.expander(
-                    f"{msg.get('sent_at', '')[:10]} - {msg.get('subject', 'No Subject')} ({msg.get('status', '')})"
+                    f"{msg.get('sent_at', '')[:10]} - {msg.get('subject') or 'No Subject'} ({msg.get('status') or 'Unknown'})"
                 ):
                     st.write(msg.get("body", ""))
 

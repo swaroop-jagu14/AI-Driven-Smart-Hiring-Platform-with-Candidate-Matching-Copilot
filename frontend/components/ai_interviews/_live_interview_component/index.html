@@ -31,9 +31,12 @@
  * No camera. Voice only: TTS (speechSynthesis) for the AI interviewer,
  * live SpeechRecognition (interim + final results) for the candidate,
  * with a 5-second continuous-silence timer to auto-finalize each answer.
- * A one-click gate requests real OS-level full-screen (not just filling the
- * browser viewport) before the interview starts, since the Fullscreen API
- * requires a direct user gesture.
+ * Two gates run before any question is asked. The first requests real
+ * OS-level full-screen (not just filling the browser viewport), since the
+ * Fullscreen API requires a direct user gesture. The second is a dedicated
+ * "Start Interview" button, so entering full-screen no longer launches the
+ * interview by itself -- the candidate gets a beat to settle in, and the
+ * first question is spoken from its own click.
  */
 
 function sendToStreamlit(type, data) {
@@ -71,7 +74,15 @@ let lastSpeechTime = 0;
 let silenceTimer = null;
 let tornDown = false;
 let els = null; // cached DOM refs into the portaled overlay
-let gateDismissed = false;
+let fullscreenEntered = false;   // the full-screen gate has been passed
+let gateDismissed = false;       // the candidate has pressed Start Interview
+// Is anything currently driving the question on screen? questionActive is
+// true from the moment a question starts being spoken until its answer is
+// finalized; answerInFlight covers the gap after that while Python is
+// evaluating. If BOTH are false while a question is still on screen, nothing
+// will ever move the interview forward again -- see onRender's stall check.
+let questionActive = false;
+let answerInFlight = false;
 let pendingQuestionText = null;
 
 function waveBarsHtml(cls) {
@@ -154,6 +165,8 @@ function buildOverlay() {
       #${ROOT_ID} .primary-btn:hover { transform: translateY(-1px); box-shadow: 0 14px 30px rgba(99,102,241,0.55); }
       #${ROOT_ID} .primary-btn:active { transform: translateY(0); }
       #${ROOT_ID} .gate-hint { margin-top: 16px; font-size: 0.76rem; color: #5B6478; }
+      #${ROOT_ID} .gate-steps { margin: 0 0 22px 0; font-size: 0.74rem; font-weight: 700;
+        letter-spacing: 0.09em; text-transform: uppercase; color: #6366F1; }
 
       /* ---- Completion view (shown after the final question) ---- */
       #${ROOT_ID} .completion-panel { display: flex; flex-direction: column; align-items: center; text-align: center;
@@ -300,10 +313,20 @@ function buildOverlay() {
     <div class="stage">
       <div class="gate-panel" id="ai-iv-gate">
         <div class="gate-icon">🖥️</div>
+        <div class="gate-steps">Step 1 of 2</div>
         <h2 class="gate-title">Ready to begin?</h2>
-        <p class="gate-desc">Click below to enter full-screen mode and start your voice interview. The AI interviewer will speak each question aloud -- just answer naturally.</p>
-        <button class="primary-btn" id="ai-iv-gate-btn">Enter Full Screen &amp; Start</button>
+        <p class="gate-desc">Click below to enter full-screen mode. Nothing starts yet -- you will get a Start button once you are in full screen.</p>
+        <button class="primary-btn" id="ai-iv-gate-btn">Enter Full Screen</button>
         <div class="gate-hint">Your microphone is already enabled from the previous step.</div>
+      </div>
+
+      <div class="gate-panel" id="ai-iv-start-gate" style="display:none;">
+        <div class="gate-icon">🎤</div>
+        <div class="gate-steps">Step 2 of 2</div>
+        <h2 class="gate-title">Start your interview</h2>
+        <p class="gate-desc">The AI interviewer will speak the first question as soon as you press Start, then listen for your answer. Take a moment -- the interview begins only when you are ready.</p>
+        <button class="primary-btn" id="ai-iv-start-btn">▶&nbsp;&nbsp;Start Interview</button>
+        <div class="gate-hint">Answer out loud; the interview moves on by itself once you stop speaking.</div>
       </div>
 
       <div class="interview-content" id="ai-iv-interview-content" style="display:none;">
@@ -367,6 +390,8 @@ function buildOverlay() {
     footerNote: root.querySelector("#ai-iv-footer-note"),
     gate: root.querySelector("#ai-iv-gate"),
     gateBtn: root.querySelector("#ai-iv-gate-btn"),
+    startGate: root.querySelector("#ai-iv-start-gate"),
+    startBtn: root.querySelector("#ai-iv-start-btn"),
     interviewContent: root.querySelector("#ai-iv-interview-content"),
     avatarWrap: root.querySelector("#ai-iv-avatar-wrap"),
     waveRow: root.querySelector("#ai-iv-wave-row"),
@@ -385,7 +410,8 @@ function buildOverlay() {
     completionBtn: root.querySelector("#ai-iv-completion-btn"),
   };
 
-  els.gateBtn.onclick = dismissGate;
+  els.gateBtn.onclick = enterFullScreenGate;
+  els.startBtn.onclick = startInterview;
   els.completionBtn.onclick = onBackToListClick;
 
   parentDoc.addEventListener("visibilitychange", onVisibilityChange);
@@ -422,16 +448,29 @@ function exitFullscreenSafely() {
 function showSection(name) {
   if (!els) return;
   els.gate.style.display = name === "gate" ? "flex" : "none";
+  els.startGate.style.display = name === "start" ? "flex" : "none";
   els.interviewContent.style.display = name === "interview" ? "flex" : "none";
   els.completion.style.display = name === "completion" ? "flex" : "none";
   els.progressWrap.style.display = name === "interview" ? "block" : "none";
   els.footerNote.style.display = name === "interview" ? "block" : "none";
 }
 
-function dismissGate() {
+// Step 1: take the full-screen gesture, then hand over to the Start panel.
+// Deliberately does NOT begin the interview -- entering full-screen and
+// starting are two separate, explicit clicks.
+function enterFullScreenGate() {
+  if (fullscreenEntered) return;
+  fullscreenEntered = true;
+  requestFullscreenSafely();
+  showSection("start");
+}
+
+// Step 2: the dedicated Start button. The first question is spoken from
+// this click, which also doubles as the user gesture Chrome wants before
+// speechSynthesis and getUserMedia will run.
+function startInterview() {
   if (gateDismissed) return;
   gateDismissed = true;
-  requestFullscreenSafely();
   showSection("interview");
   if (pendingQuestionText) speakQuestion(pendingQuestionText);
 }
@@ -512,19 +551,43 @@ function setQuestionText(text) {
 const POST_SPEECH_SETTLE_MS = 600;
 
 function speakQuestion(text) {
+  questionActive = true;
+  answerInFlight = false;
   setState("speaking", "Speaking");
   setQuestionText(text);
   els.responseLabel.innerHTML = "Your Response";
   renderResponse("", "Listen to the question...");
+
+  let listeningStarted = false;
+  const beginListening = () => {
+    if (listeningStarted) return;
+    listeningStarted = true;
+    startListening();
+  };
+
+  // Safety net: speechSynthesis's onend/onerror are known to sometimes
+  // never fire at all in Chrome -- most reliably reproduced right after a
+  // fullscreen transition, which is exactly what happens immediately
+  // before this call on question 1 (the gate button's click handler enters
+  // fullscreen, then speaks the first question in the same tick). If
+  // neither event fires, startListening() -- and with it the mic AND the
+  // 5s/10s silence timers -- would never start, leaving the interview
+  // stuck on that question forever with nothing able to time it out. Estimate
+  // a generous max speaking duration from the text length and force
+  // listening to begin anyway if we're still waiting past that point.
+  const estimatedSpeechMs = Math.max(4000, text.split(/\s+/).length * 450) + 3000;
+  const watchdog = setTimeout(beginListening, estimatedSpeechMs);
+
   try {
     window.speechSynthesis.cancel();
     const utter = new SpeechSynthesisUtterance(text);
     utter.rate = 1.0;
-    utter.onend = () => setTimeout(startListening, POST_SPEECH_SETTLE_MS);
-    utter.onerror = () => setTimeout(startListening, POST_SPEECH_SETTLE_MS);
+    utter.onend = () => { clearTimeout(watchdog); setTimeout(beginListening, POST_SPEECH_SETTLE_MS); };
+    utter.onerror = () => { clearTimeout(watchdog); setTimeout(beginListening, POST_SPEECH_SETTLE_MS); };
     window.speechSynthesis.speak(utter);
   } catch (e) {
-    startListening();
+    clearTimeout(watchdog);
+    beginListening();
   }
 }
 
@@ -640,6 +703,8 @@ function checkSilence() {
 }
 
 function finalizeAnswer(text) {
+  questionActive = false;
+  answerInFlight = true;
   clearInterval(silenceTimer);
   silenceTimer = "done";
   try { recognition && recognition.stop(); } catch (e) {}
@@ -656,6 +721,19 @@ function teardown() {
   try { window.speechSynthesis.cancel(); } catch (e) {}
   try { recognition && recognition.stop(); } catch (e) {}
   if (silenceTimer && silenceTimer !== "done") clearInterval(silenceTimer);
+  // Nothing is driving the interview any more. Reset the gates too: teardown
+  // is not always final -- the "Try Again" retry path tears the overlay down
+  // to show a normal Streamlit button and then renders this component again
+  // on the SAME question. Leaving gateDismissed/fullscreenEntered set meant
+  // it came back to a dead screen with no mic and no timers; leaving them
+  // clear brings the candidate back through the full-screen + Start gate,
+  // whose click is also the user gesture Chrome needs before it will speak
+  // or re-enter full-screen.
+  questionActive = false;
+  answerInFlight = false;
+  gateDismissed = false;
+  fullscreenEntered = false;
+  pendingQuestionText = null;
   exitFullscreenSafely();
   removeOverlay();
 }
@@ -672,6 +750,12 @@ function onRender(args) {
 
   if (args.stop) { teardown(); return; }
 
+  // We are being rendered live again, so whatever tore the overlay down
+  // earlier (an abort, or the retry path) is over. Without clearing this,
+  // startListening() would return immediately forever and the interview
+  // could never continue past the question it failed on.
+  tornDown = false;
+
   buildOverlay();
 
   if (args.completed) {
@@ -681,15 +765,26 @@ function onRender(args) {
 
   renderProgress(args.question_index, args.total_questions);
 
-  if (args.question_index !== lastHandledIndex) {
+  const isNewQuestion = args.question_index !== lastHandledIndex;
+  // Same question as last render, but neither the speak/listen cycle nor an
+  // in-flight answer is running: nothing will ever advance the interview
+  // from here (no mic, no silence timer, so not even the no-answer timeout
+  // can fire). This is what left the interview frozen on one question after
+  // a failed answer submission. Re-ask it instead of sitting on a dead screen.
+  const isStalled = !isNewQuestion && !questionActive && !answerInFlight;
+
+  if (isNewQuestion || isStalled) {
     lastHandledIndex = args.question_index;
+    answerInFlight = false;
     if (silenceTimer && silenceTimer !== "done") clearInterval(silenceTimer);
     try { recognition && recognition.stop(); } catch (e) {}
     if (gateDismissed) {
       speakQuestion(args.question);
     } else {
       pendingQuestionText = args.question;
-      showSection("gate");
+      // Stay on whichever pre-start panel the candidate is on -- a re-render
+      // must not throw them back to the full-screen gate they already passed.
+      showSection(fullscreenEntered ? "start" : "gate");
     }
   }
 }

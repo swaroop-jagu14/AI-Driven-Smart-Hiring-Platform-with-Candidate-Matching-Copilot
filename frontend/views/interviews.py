@@ -86,7 +86,7 @@ def render_question_generator(interview_options: list[dict]):
         regenerate_clicked = st.button("Regenerate", disabled=job_unresolved, key=f"regenerate_questions_{selected_id}")
 
     if generate_clicked or regenerate_clicked:
-        with st.spinner("Qwen2.5-Coder is generating interview questions..."):
+        with st.spinner("AI is generating interview questions... This may take a moment..."):
             response = api_client.generate_interview_questions(
                 selected_id, round_type, difficulty, int(count), regenerate=regenerate_clicked
             )
@@ -216,7 +216,20 @@ with col_right:
         else:
             cand_data_map = {c["name"]: c for c in candidates}
             selected_cand_name = st.selectbox("Candidate *", list(cand_data_map.keys()))
-            stage = st.selectbox("Interview Stage", ["Technical Assessment", "Coding Round", "HR Culture Fit", "System Design"])
+            # "AI Interview" is the round the AI Interviews page looks for
+            # (list_screen.py filters on Round == "AI Interview"). Without it
+            # here there was no way to schedule one, so that page could only
+            # ever be empty while telling the user to come and pick it.
+            stage = st.selectbox(
+                "Interview Stage",
+                ["Technical Assessment", "Coding Round", "HR Culture Fit", "System Design",
+                 "AI Interview"],
+            )
+            if stage == "AI Interview":
+                st.caption(
+                    "The candidate answers by voice and is scored automatically. "
+                    "Run it from the **AI Interviews** page once it is scheduled."
+                )
             interviewer = st.text_input("Assign Interviewer", value="Ava Morgan")
             
             c_date, c_time = st.columns(2)

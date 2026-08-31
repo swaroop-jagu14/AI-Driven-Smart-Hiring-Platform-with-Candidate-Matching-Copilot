@@ -3,7 +3,8 @@ import streamlit as st
 import pandas as pd
 
 from frontend.components import api_client
-from frontend.services.cache import get_candidates_cached, get_jobs_cached
+from frontend.services.cache import get_candidates_cached, get_jobs_cached, get_candidate_cached
+from backend.schemas.entities import AI_INTERVIEW_ROUND, default_duration_for_round
 
 def _init_state():
     if "interview_view" not in st.session_state:
@@ -25,9 +26,9 @@ def _render_list_view():
     
     col1, col2, col3, col4 = st.columns(4)
     with col1:
-        status_filter = st.selectbox("Status", ["All", "Scheduled", "Feedback Logged", "Completed", "Cancelled"])
+        status_filter = st.selectbox("Status", ["All", "Unscheduled", "Scheduled", "Feedback Logged", "Completed", "Cancelled"])
     with col2:
-        round_filter = st.selectbox("Round", ["All", "HR Screen", "Technical", "Coding", "Behavioral", "System Design", "Managerial"])
+        round_filter = st.selectbox("Round", ["All", "HR Screen", "Technical", "Coding", "Behavioral", "System Design", "Managerial", "AI Interview"])
     with col3:
         st.write("")
         st.write("")
@@ -102,31 +103,91 @@ def _render_schedule_view():
     if not cands or not jobs:
         st.warning("Please ensure there are Candidates and Jobs in the system before scheduling.")
         return
-        
-    c_data_map = {c.get("name", "Unknown"): c for c in cands if isinstance(c, dict)}
-    j_map = {j["title"]: j["id"] for j in jobs}
-    
+
+    # Keyed by name alone, candidates sharing a name (this data has several)
+    # would silently collapse to whichever is last — the dropdown would show
+    # one person but resolve to a different one underneath. Select by list
+    # index (always unique) instead.
+    valid_cands = [c for c in cands if isinstance(c, dict)]
+
     # Pre-fill logic
     prefill_cid = st.session_state.get("schedule_candidate_id")
     default_c_idx = 0
     if prefill_cid:
-        for i, c in enumerate(cands):
-            if isinstance(c, dict) and c.get("id") == prefill_cid:
+        for i, c in enumerate(valid_cands):
+            if c.get("id") == prefill_cid:
                 default_c_idx = i
                 break
-                
+
     with st.container(border=True):
         col1, col2 = st.columns(2)
         with col1:
-            sel_cand_name = st.selectbox("Candidate *", list(c_data_map.keys()), index=default_c_idx)
-            sel_job_title = st.selectbox("Job *", list(j_map.keys()))
+            sel_cand_idx = st.selectbox(
+                "Candidate *",
+                options=list(range(len(valid_cands))),
+                index=default_c_idx,
+                format_func=lambda i: valid_cands[i].get("name", "Unknown"),
+            )
+            selected_cand = valid_cands[sel_cand_idx]
+            candidate_id = selected_cand.get("id")
+
+            # Only offer jobs this candidate actually applied to — picking
+            # from every job in the system was how "no application found"
+            # happened in the first place. Pulled from the candidate detail
+            # endpoint, which (unlike the list view) returns every
+            # application, not just one.
+            cand_detail = get_candidate_cached(candidate_id) or {}
+            applications = cand_detail.get("applications", []) or []
+
+            if not applications:
+                st.warning(f"{selected_cand.get('name', 'This candidate')} hasn't applied to any job yet — nothing to schedule an interview for.")
+                link_col1, link_col2 = st.columns([3, 1])
+                with link_col1:
+                    link_job_idx = st.selectbox(
+                        "Link this candidate to a job",
+                        options=list(range(len(jobs))),
+                        format_func=lambda i: f"{jobs[i]['title']} ({jobs[i].get('department') or 'N/A'})",
+                        key="schedule_link_job_select",
+                    )
+                with link_col2:
+                    st.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
+                    if st.button("Link", key="schedule_link_job_btn", width="stretch"):
+                        link_job_id = jobs[link_job_idx]["id"]
+                        result = api_client.apply_candidate_to_job(candidate_id, link_job_id)
+                        if result and not result.get("error"):
+                            get_candidate_cached.clear()
+                            st.toast("Candidate linked to job — pick their job below now.", icon="✅")
+                            st.rerun()
+                        else:
+                            reason = result.get("error") if result else "Unknown error"
+                            st.error(f"Failed to link candidate to job: {reason}")
+                selected_app = None
+                selected_job_id = None
+            else:
+                sel_app_idx = st.selectbox(
+                    "Job *",
+                    options=list(range(len(applications))),
+                    format_func=lambda i: f"{applications[i]['job_title']} ({applications[i].get('job_department') or 'N/A'})",
+                )
+                selected_app = applications[sel_app_idx]
+                selected_job_id = selected_app["job_id"]
+
             iv_round = st.selectbox("Round *", ["HR Screen", "Technical", "Coding", "Behavioral", "System Design", "Managerial", "AI Interview"])
             iv_type = st.selectbox("Type", ["Online", "Offline"])
             platform = st.selectbox("Meeting Platform", ["Google Meet", "Zoom", "Microsoft Teams", "In-person"])
         with col2:
             date = st.date_input("Date *", min_value=datetime.date.today())
             time = st.time_input("Time *", value=datetime.time(10, 0))
-            duration = st.number_input("Duration (mins) *", value=60, step=15)
+            # An AI Interview is a short automated voice screen, not an
+            # hour-long panel slot -- default it to minutes and step by 1 so
+            # the 15-minute step can't drag it back up to an hour.
+            _is_ai_round = iv_round == AI_INTERVIEW_ROUND
+            duration = st.number_input(
+                "Duration (mins) *",
+                min_value=1,
+                value=default_duration_for_round(iv_round),
+                step=1 if _is_ai_round else 15,
+            )
             timezone = st.selectbox("Timezone", ["UTC", "America/New_York", "America/Los_Angeles", "Europe/London", "Asia/Kolkata"])
             
         link = st.text_input("Meeting Link (if Online)")
@@ -134,27 +195,12 @@ def _render_schedule_view():
         recruiter = st.text_input("Interviewer Name(s) (comma separated)")
         instructions = st.text_area("Instructions for Candidate")
         
-        if st.button("Schedule Interview", type="primary"):
-            selected_cand = c_data_map.get(sel_cand_name, {})
-            candidate_id = selected_cand.get("id")
-            selected_job_id = j_map.get(sel_job_title)
-            # Resolve the correct application_id for the selected candidate + job.
-            # get_candidates_cached() without job_id returns each candidate's first
-            # application; if that does not match the selected job we do a targeted
-            # lookup with job_id so the backend receives the right application_id.
-            application_id = None
-            if selected_cand.get("job_id") == selected_job_id:
-                application_id = selected_cand.get("application_id")
-            else:
-                for c in get_candidates_cached(job_id=selected_job_id):
-                    if isinstance(c, dict) and c.get("id") == candidate_id:
-                        application_id = c.get("application_id")
-                        break
-            if not application_id:
-                st.error("No application was found for the selected candidate and job. Please select a candidate from an existing application.")
-                return
+        if st.button("Schedule Interview", type="primary", disabled=selected_app is None):
+            # application_id/job_id came straight from this candidate's own
+            # applications list above, so there's nothing left to resolve or
+            # mismatch here.
             payload = {
-                "application_id": application_id,
+                "application_id": selected_app["id"],
                 "candidate_id": candidate_id,
                 "job_id": selected_job_id,
                 "date": date.isoformat(),
@@ -204,16 +250,86 @@ def _render_detail_view():
     t1, t2, t3 = st.tabs(["Schedule Info", "AI Questions", "Feedback & Decision"])
     
     with t1:
-        st.markdown(f"""
-        **Job**: {job_title}  
-        **Status**: {iv.get('status')}  
-        **Date**: {iv.get('date')}  
-        **Time**: {iv.get('time')} ({iv.get('timezone', 'UTC')})  
-        **Duration**: {iv.get('duration')} mins  
-        **Platform**: {iv.get('meeting_platform')}  
-        **Link**: [{iv.get('meeting_link')}]({iv.get('meeting_link')})  
-        **Interviewer(s)**: {iv.get('recruiter_name')}  
-        """)
+        st.markdown(f"**Job**: {job_title}")
+        # A round created by a "Next Round" decision arrives here with no date
+        # or time -- this tab is where it gets scheduled, so it has to be an
+        # editable form rather than a read-only summary. Going back to
+        # "Schedule New" for it is what produced duplicate rows.
+        unscheduled = not (iv.get("date") and iv.get("time"))
+        if unscheduled:
+            st.warning("This round has no date or time yet. Fill in the details below to schedule it.")
+
+        with st.form(f"schedule_info_{iv_id}"):
+            round_options = ["HR Screen", "Technical", "Coding", "Behavioral", "System Design", "Managerial", "AI Interview"]
+            stored_round = iv.get("round") or ""
+            # An auto-created round is named "Round 2" etc., which is not one of
+            # the offered names -- append it so the current value stays visible
+            # and is not silently rewritten on save.
+            if stored_round and stored_round not in round_options:
+                round_options = [stored_round] + round_options
+
+            c1, c2 = st.columns(2)
+            with c1:
+                new_round = st.selectbox("Round *", round_options, index=round_options.index(stored_round) if stored_round in round_options else 0)
+                type_options = ["Online", "Offline"]
+                new_type = st.selectbox("Type", type_options, index=type_options.index(iv.get("type")) if iv.get("type") in type_options else 0)
+                platform_options = ["Google Meet", "Zoom", "Microsoft Teams", "In-person"]
+                new_platform = st.selectbox("Meeting Platform", platform_options, index=platform_options.index(iv.get("meeting_platform")) if iv.get("meeting_platform") in platform_options else 0)
+                # Inside st.form, so new_round only updates on submit -- key
+                # the default off the round as it is stored today.
+                _stored_is_ai = stored_round == AI_INTERVIEW_ROUND
+                new_duration = st.number_input(
+                    "Duration (mins) *",
+                    min_value=1,
+                    value=int(iv.get("duration") or default_duration_for_round(stored_round)),
+                    step=1 if _stored_is_ai else 15,
+                )
+            with c2:
+                try:
+                    default_date = datetime.date.fromisoformat(iv.get("date") or "")
+                except ValueError:
+                    default_date = datetime.date.today() + datetime.timedelta(days=1)
+                new_date = st.date_input("Date *", value=default_date)
+                default_time = datetime.time(10, 0)
+                for fmt in ("%H:%M:%S", "%H:%M"):
+                    try:
+                        default_time = datetime.datetime.strptime(iv.get("time") or "", fmt).time()
+                        break
+                    except ValueError:
+                        continue
+                new_time = st.time_input("Time *", value=default_time)
+                tz_options = ["UTC", "America/New_York", "America/Los_Angeles", "Europe/London", "Asia/Kolkata"]
+                new_tz = st.selectbox("Timezone", tz_options, index=tz_options.index(iv.get("timezone")) if iv.get("timezone") in tz_options else 0)
+
+            new_link = st.text_input("Meeting Link (if Online)", value=iv.get("meeting_link") or "")
+            new_location = st.text_input("Location (if In-person)", value=iv.get("location") or "")
+            new_recruiter = st.text_input("Interviewer Name(s) (comma separated)", value=iv.get("recruiter_name") or "")
+            new_instructions = st.text_area("Instructions for Candidate", value=iv.get("instructions") or "")
+
+            if st.form_submit_button("Schedule This Round" if unscheduled else "Save Changes", type="primary"):
+                payload = {
+                    "date": new_date.isoformat(),
+                    "time": new_time.strftime("%H:%M"),
+                    "duration": int(new_duration),
+                    "round": new_round,
+                    "type": new_type,
+                    "meeting_platform": new_platform,
+                    "meeting_link": new_link,
+                    "location": new_location,
+                    "panel_members": [x.strip() for x in new_recruiter.split(",") if x.strip()],
+                    "recruiter_name": new_recruiter,
+                    "instructions": new_instructions,
+                    "timezone": new_tz,
+                    "status": "Scheduled",
+                }
+                if api_client.update_interview(iv_id, payload):
+                    st.toast("Round scheduled." if unscheduled else "Interview updated.", icon="✅")
+                    api_client.clear_interviews_cache()
+                    st.rerun()
+                else:
+                    st.error("Failed to save the interview schedule.")
+
+        st.caption(f"Status: {iv.get('status')}")
         
     with t2:
         st.markdown("Generate targeted interview questions based on the candidate's resume and job requirements.")
@@ -241,7 +357,10 @@ def _render_detail_view():
             with st.spinner("AI is generating questions..."):
                 response = api_client.generate_interview_questions(iv_id, round_type, diff, int(num_q))
                 if response and response.get("questions"):
-                    st.session_state[f"iv_questions_{iv_id}"] = response["questions"]
+                    # Keyed by the configuration it was generated for. Keyed by
+                    # interview alone, changing the round or the count still
+                    # showed the previous set, so the count looked ignored.
+                    st.session_state[f"iv_questions_{iv_id}|{question_cache_key}"] = response["questions"]
                     st.success("Questions Generated!")
                     api_client.clear_interviews_cache()
                 elif response and response.get("error"):
@@ -249,7 +368,8 @@ def _render_detail_view():
                 else:
                     st.error("Failed to generate questions. Please try again.")
 
-        qs_cached = st.session_state.get(f"iv_questions_{iv_id}") or iv.get("generated_question_sets", {}).get(question_cache_key, [])
+        qs_cached = (st.session_state.get(f"iv_questions_{iv_id}|{question_cache_key}")
+                     or iv.get("generated_question_sets", {}).get(question_cache_key, []))
         if qs_cached:
             st.markdown("### Generated Questions")
             for i, q in enumerate(qs_cached):

@@ -1,19 +1,20 @@
 """services/llm_service.py - LLM service for AI Assistant. Service for communicating with LLM providers. """
 from typing import Optional, List, Dict, Any
 import httpx
+from backend.core.config import settings
 
 
 class LLMService:
     """Service for communicating with LLM providers."""
 
     def __init__(self):
-        self.backend_url = "http://localhost:8000"
+        self.backend_url = settings.backend_url.rstrip("/")
         self._client: Optional[httpx.Client] = None
 
     def _get_client(self) -> httpx.Client:
         """Get or create the API client."""
         if self._client is None:
-            self._client = httpx.Client(timeout=120.0)
+            self._client = httpx.Client(timeout=250.0)
         return self._client
 
     def chat(self, message: str, history: List[Dict[str, str]], context: Optional[Dict[str, Any]] = None) -> str:
@@ -37,7 +38,7 @@ class LLMService:
             response = client.post(
                 f"{self.backend_url}/copilot/chat",
                 json=payload,
-                timeout=120.0,
+                timeout=250.0,
             )
             if response.status_code == 200:
                 data = response.json()
